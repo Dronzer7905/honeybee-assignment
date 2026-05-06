@@ -1,0 +1,11 @@
+fastapi
+uvicorn
+sqlalchemy
+pymysql
+python-dotenv
+python-multipart
+slowapi
+requests
+selenium
+webdriver-manager
+pytest
