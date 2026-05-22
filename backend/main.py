@@ -2,6 +2,7 @@
 # Honeybee API: Backend services for the business listing dashboard
 
 from typing import List
+from pydantic import BaseModel
 from fastapi import FastAPI, Depends, Query, Request, Header, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
@@ -13,7 +14,7 @@ from slowapi.errors import RateLimitExceeded
 from dotenv import load_dotenv
 import models, schemas
 from database import SessionLocal, engine, get_db
-import json, io, csv, os, subprocess
+import json, io, csv, os, subprocess, uuid, threading, importlib.util
 
 load_dotenv()
 
@@ -51,6 +52,26 @@ async def verify_api_key(x_api_key: str = Header(...)):
         raise HTTPException(status_code=403, detail="Invalid API Key")
 
 
+# ─── live scrape session tracking ─────────────────────────
+scrape_sessions = {}
+
+
+def _get_scraper_module():
+    """dynamically import scrapper-scripts-v2.py (filename has hyphens)"""
+    spec = importlib.util.spec_from_file_location(
+        "scraper_v2",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "scrapper-scripts-v2.py")
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class ScrapeRequest(BaseModel):
+    query: str
+    target: int = 20
+
+
 # ─── routes ───────────────────────────────────────────────
 
 @app.get("/")
@@ -72,6 +93,115 @@ async def trigger_scrape(request: Request, background_tasks: BackgroundTasks):
     background_tasks.add_task(run_scraper)
     return {"status": "started", "message": "Scraper running in background"}
 
+
+# ─── live scrape with progress ────────────────────────────
+
+@app.post("/scrape-live", dependencies=[Depends(verify_api_key)])
+@limiter.limit("3/minute")
+async def start_live_scrape(request: Request, body: ScrapeRequest):
+    """start a custom scrape with a user-provided query and live progress tracking"""
+    query = body.query.strip()
+    target = max(1, min(body.target, 100))
+
+    if not query:
+        raise HTTPException(400, "Query is required")
+
+    # prevent multiple simultaneous scrapes
+    active = [s for s in scrape_sessions.values() if not s["done"]]
+    if len(active) >= 2:
+        raise HTTPException(429, "Too many active scrapes — wait for current ones to finish")
+
+    session_id = str(uuid.uuid4())[:8]
+    scrape_sessions[session_id] = {
+        "status": "starting",
+        "query": query,
+        "target": target,
+        "found": 0,
+        "logs": [],
+        "results": [],
+        "done": False
+    }
+
+    thread = threading.Thread(
+        target=_run_live_scrape,
+        args=(session_id, query, target),
+        daemon=True
+    )
+    thread.start()
+
+    return {"session_id": session_id, "status": "started", "query": query, "target": target}
+
+
+def _run_live_scrape(session_id, query, target):
+    """background thread: runs scraper and updates session dict in real time"""
+    session = scrape_sessions[session_id]
+
+    def on_progress(event):
+        session["logs"].append({"type": event["type"], "message": event["message"]})
+        if event["type"] == "found":
+            session["found"] = event.get("count", session["found"] + 1)
+            if "lead" in event:
+                session["results"].append(event["lead"])
+        session["status"] = event["type"]
+
+    try:
+        scraper = _get_scraper_module()
+        results = scraper.scrape_single_query(query, target, on_progress)
+
+        # push results to database
+        if results:
+            db = SessionLocal()
+            try:
+                inserted = 0
+                for item in results:
+                    exists = db.query(models.ListingMaster).filter(
+                        models.ListingMaster.business_name == item.get("business_name"),
+                        models.ListingMaster.phone == item.get("phone")
+                    ).first()
+                    if not exists:
+                        db.add(models.ListingMaster(**item))
+                        inserted += 1
+                db.commit()
+                session["logs"].append({
+                    "type": "db",
+                    "message": f"Saved {inserted} new listings to database"
+                })
+            except Exception as e:
+                db.rollback()
+                session["logs"].append({
+                    "type": "error",
+                    "message": f"Database error: {str(e)[:100]}"
+                })
+            finally:
+                db.close()
+
+        session["status"] = "complete"
+    except Exception as e:
+        session["status"] = "error"
+        session["logs"].append({"type": "error", "message": f"Fatal error: {str(e)[:200]}"})
+    finally:
+        session["done"] = True
+
+
+@app.get("/scrape-progress/{session_id}")
+async def get_scrape_progress(session_id: str):
+    """poll this endpoint for real-time scrape progress"""
+    if session_id not in scrape_sessions:
+        raise HTTPException(404, "Session not found")
+
+    session = scrape_sessions[session_id]
+    return {
+        "status": session["status"],
+        "query": session["query"],
+        "target": session["target"],
+        "found": session["found"],
+        "logs": session["logs"],
+        "results": session["results"],
+        "done": session["done"]
+    }
+
+
+# ─── existing routes ─────────────────────────────────────
 
 @app.post("/sync-cache", dependencies=[Depends(verify_api_key)])
 def sync_cache(db: Session = Depends(get_db)):
@@ -113,13 +243,13 @@ def export_csv(db: Session = Depends(get_db)):
 
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["ID", "Business Name", "Category", "City", "Address", "Phone", "Source", "Created At"])
+    writer.writerow(["ID", "Business Name", "Category", "City", "Address", "Phone", "Website", "Source", "Source Link", "Created At"])
 
     for row in listings:
         writer.writerow([
             row.id, row.business_name, row.category,
-            row.city, row.address, row.phone,
-            row.source, row.created_at
+            row.city, row.address, row.phone, row.website,
+            row.source, row.source_link, row.created_at
         ])
 
     output.seek(0)
@@ -137,6 +267,7 @@ def get_listings(
     search: str = Query(None),
     category: str = Query(None),
     city: str = Query(None),
+    status: str = Query(None),
     db: Session = Depends(get_db)
 ):
     """paginated listing fetch — supports search and filter params"""
@@ -148,8 +279,21 @@ def get_listings(
         q = q.filter(models.ListingMaster.category == category)
     if city:
         q = q.filter(models.ListingMaster.city == city)
+    if status:
+        q = q.filter(models.ListingMaster.status == status)
 
     return q.order_by(models.ListingMaster.created_at.desc()).offset(skip).limit(limit).all()
+
+
+@app.patch("/listings/{listing_id}/status")
+def update_listing_status(listing_id: int, body: schemas.StatusUpdate, db: Session = Depends(get_db)):
+    """update lead status for tracking"""
+    listing = db.query(models.ListingMaster).filter(models.ListingMaster.id == listing_id).first()
+    if not listing:
+        raise HTTPException(404, "Listing not found")
+    listing.status = body.status
+    db.commit()
+    return {"status": "updated", "id": listing_id, "new_status": body.status}
 
 
 # ─── stats endpoints (for the charts) ────────────────────

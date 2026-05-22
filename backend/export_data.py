@@ -41,7 +41,9 @@ def export_dump():
   city VARCHAR(100) NOT NULL,
   address TEXT,
   phone VARCHAR(20),
+  website VARCHAR(255),
   source VARCHAR(50),
+  source_link TEXT,
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
   INDEX idx_category (category),
   INDEX idx_city (city),
@@ -51,7 +53,7 @@ def export_dump():
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;\n\n""")
 
             # write all the data as insert statements
-            f.write("INSERT INTO listing_master (business_name, category, city, address, phone, source, created_at) VALUES\n")
+            f.write("INSERT INTO listing_master (business_name, category, city, address, phone, website, source, source_link, created_at) VALUES\n")
 
             for i, row in enumerate(listings):
                 # escape single quotes in the data
@@ -60,10 +62,12 @@ def export_dump():
                 city = row.city.replace("'", "\\'") if row.city else ""
                 addr = row.address.replace("'", "\\'") if row.address else ""
                 phone = row.phone.replace("'", "\\'") if row.phone else ""
+                ws = row.website.replace("'", "\\'") if row.website else "Not Available"
                 src = row.source.replace("'", "\\'") if row.source else ""
+                sl = row.source_link.replace("'", "\\'") if row.source_link else "Not Available"
                 ts = row.created_at.strftime("%Y-%m-%d %H:%M:%S") if row.created_at else ""
 
-                line = f"('{bname}', '{cat}', '{city}', '{addr}', '{phone}', '{src}', '{ts}')"
+                line = f"('{bname}', '{cat}', '{city}', '{addr}', '{phone}', '{ws}', '{src}', '{sl}', '{ts}')"
 
                 if i < len(listings) - 1:
                     f.write(line + ",\n")

@@ -12,7 +12,14 @@ class ListingBase(BaseModel):
     city: str
     address: str
     phone: str
+    website: Optional[str] = None
     source: str
+    source_link: Optional[str] = None
+    status: Optional[str] = "New"
+
+
+class StatusUpdate(BaseModel):
+    status: str
 
 
 class ListingCreate(ListingBase):

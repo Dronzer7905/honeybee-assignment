@@ -15,7 +15,10 @@ class ListingMaster(Base):
     city = Column(String(100), nullable=False)
     address = Column(Text)
     phone = Column(String(20))
+    website = Column(String(255))
     source = Column(String(50))
+    source_link = Column(Text)
+    status = Column(String(30), default="New")
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
     # prevent same business+phone from being inserted twice
